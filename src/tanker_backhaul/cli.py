@@ -34,9 +34,25 @@ def build_parser() -> argparse.ArgumentParser:
     demo_p = sub.add_parser("demo", help="Run end-to-end backhaul matching and rollback demo")
     demo_p.add_argument("--db-path", default=":memory:", help="SQLite WAL path or :memory:")
 
+    recover_p = sub.add_parser(
+        "recover",
+        aliases=["recovery", "recover-batches"],
+        help="Run withdrawal cascade recovery demo with split-batch parity and rollback guard",
+    )
+    recover_p.add_argument("--db-path", default=":memory:", help="SQLite WAL path or :memory:")
+
     bench_p = sub.add_parser("bench", help="Run O(N) linear latency and tracemalloc benchmark")
     bench_p.add_argument("--items", type=int, default=1500, help="Total tanker bid slots to process")
     bench_p.add_argument("--batch-size", type=int, default=50, help="Slots per micro-batch step")
+
+    rec_bench_p = sub.add_parser(
+        "recover-bench",
+        aliases=["recovery-bench", "recovery_bench"],
+        help="Benchmark restoring 1000 withdrawn-cascade orders against the linear baseline (5x budget)",
+    )
+    rec_bench_p.add_argument("--items", type=int, default=1000, help="Compliant orders to restore")
+    rec_bench_p.add_argument("--batch-size", type=int, default=50, help="Logical batch size")
+    rec_bench_p.add_argument("--budget-multiplier", type=float, default=5.0, help="Allowed multiple of baseline")
 
     sub.add_parser(
         "fault-replay",
@@ -63,6 +79,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             coord.close()
         return 0
+
+    if args.command in {"recover", "recovery", "recover-batches"}:
+        coord = TankerBackhaulCoordinator(db_path=args.db_path)
+        try:
+            summary = coord.run_recovery_demo()
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        finally:
+            coord.close()
+        return 0
+
+    if args.command in {"recover-bench", "recovery-bench", "recovery_bench"}:
+        coord = TankerBackhaulCoordinator(db_path=":memory:")
+        try:
+            report = coord.recovery_bench(
+                items=args.items, batch_size=args.batch_size, budget_multiplier=args.budget_multiplier,
+            )
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        finally:
+            coord.close()
+        return 0 if report["within_budget"] else 1
 
     if args.command == "bench":
         bench = CorridorParityBenchService()

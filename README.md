@@ -9,6 +9,7 @@
 - **危化介质清洗硬掩码与特征对齐**：对不兼容介质、未清洗槽罐、填充槽位与哨兵异常值施加严格零贡献掩码，采用锚点平移高精度尺度归一化防止大基线偏移抵消与零方差除零。
 - **路由分片精确归约与微批累积**：按规范键排序执行高精度 `Decimal` 梯度与损失归约，支持逐条、微批、整批、乱序与走廊分片五态等价计算。
 - **多版本兼容性策略账本与安全门控**：基于 SQLite WAL 实现策略版本发布、检查点快照、幂等提交、乐观锁校验、版本回滚与迟到批次撤回级联冻结。
+- **撤回驱动的批次恢复裁决**：撤回洗舱误判批次后，系统逐批裁决恢复/继续冻结（回滚失效版本、撤回墓碑、载荷缺失、门控失败一律冻结并预警），从撤回前检查点精确重放合规批次重建撮合权重；乱序拆批归并恢复与整批权重等价，已撤回批次重投拒收，1000 单恢复耗时与峰值内存均在现有基准 5 倍内。
 - **可观测 CLI 与 HTTP 接口**：内置 `demo`、`bench`、`fault-replay`（别名 `fuzz`）与 `serve` 子命令及诊断 HTTP API。
 
 ## 快速运行
@@ -19,6 +20,12 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行主链路演示
 PYTHONPATH=src python3 -m tanker_backhaul.cli demo
+
+# 运行撤回恢复全链路演示（级联恢复/乱序拆批等价/回滚守卫/重投拒收）
+PYTHONPATH=src python3 -m tanker_backhaul.cli recover
+
+# 1000 单恢复性能基准（对比现有线性基准的 5 倍预算）
+PYTHONPATH=src python3 -m tanker_backhaul.cli recover-bench --items 1000 --batch-size 50
 
 # 运行五态等价与故障回放校验
 PYTHONPATH=src python3 -m tanker_backhaul.cli fault-replay

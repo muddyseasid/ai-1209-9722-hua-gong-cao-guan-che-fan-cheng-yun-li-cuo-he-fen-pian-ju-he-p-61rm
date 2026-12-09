@@ -31,6 +31,14 @@ class IdempotencyConflictError(TankerLedgerError):
     """Raised on batch_id reuse with a different payload digest."""
 
 
+class BatchWithdrawnError(TankerLedgerError):
+    """Raised when a permanently withdrawn (RETRACTED) batch_id is re-submitted."""
+
+
+class RecoveryStateError(TankerLedgerError):
+    """Raised when a recovery request targets a batch that cannot be recovered from."""
+
+
 @dataclass(frozen=True)
 class CompatibilityPolicy:
     policy_version: int
@@ -117,5 +125,20 @@ class LedgerAuditEntry:
     policy_version: int
     batch_id: str
     revision: int
+    detail: dict[str, Any]
+    created_at_ms: int
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    """Operational warning/alert emitted by withdrawal, recovery, or rejection flows."""
+
+    alert_seq: int
+    severity: str
+    code: str
+    event_type: str
+    batch_id: str
+    run_id: str
+    message: str
     detail: dict[str, Any]
     created_at_ms: int

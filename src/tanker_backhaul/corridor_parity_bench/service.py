@@ -6,7 +6,7 @@ import math
 import random
 import time
 import tracemalloc
-from typing import Sequence
+from typing import Any, Sequence
 
 from tanker_backhaul.compat_safety_gate.service import CompatSafetyGate
 from tanker_backhaul.corridor_exact_red.service import CorridorExactReducer
@@ -20,7 +20,12 @@ from tanker_backhaul.corridor_parity_bench.contracts import (
 from tanker_backhaul.hazmat_bid_intake.contracts import TankerBidSlot, WindowWatermark
 from tanker_backhaul.hazmat_bid_intake.service import HazmatBidIntakeService
 from tanker_backhaul.match_grad_accum.service import MatchGradAccumulator
-from tanker_backhaul.tanker_ledger_wal.contracts import CompatibilityPolicy, VersionConflictError
+from tanker_backhaul.recovery.service import BatchRecoveryService
+from tanker_backhaul.tanker_ledger_wal.contracts import (
+    BatchWithdrawnError,
+    CompatibilityPolicy,
+    VersionConflictError,
+)
 from tanker_backhaul.tanker_ledger_wal.service import TankerLedgerStore
 from tanker_backhaul.wash_mask_norm.service import WashMaskNormalizer
 
@@ -148,8 +153,104 @@ class CorridorParityBenchService:
         finally:
             ledger.close()
 
+        cases.extend(self._run_recovery_fault_cases())
+
         passed_n = sum(1 for c in cases if c.passed)
         return FaultReplaySummary(passed_n == len(cases), passed_n, len(cases), tuple(cases))
+
+    def _run_recovery_fault_cases(self) -> list[FaultReplayCaseResult]:
+        """Withdrawal recovery parity, withdrawn-resubmission rejection, and rollback guard."""
+        cases: list[FaultReplayCaseResult] = []
+
+        # 1) Shuffled out-of-order split pieces recover weights identical to whole batch.
+        split_ledger = TankerLedgerStore(":memory:")
+        whole_ledger = TankerLedgerStore(":memory:")
+        try:
+            policy = split_ledger.get_active_policy()
+            bids = self.generate_sample_bids(count=36, seed=4242, policy_version=policy.policy_version)
+            slot_dicts = [s.to_dict() for s in bids]
+
+            split_ledger.commit_batch_checkpoint("rc-trigger", 1, 0, "dig-t", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, 6, 6, 0, {})
+            split_ledger.commit_batch_checkpoint("rc-logical", 1, 1, "dig-l", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, len(bids), len(bids), 0, {})
+            split_ledger.retract_late_batch("rc-trigger", reason="wash_misjudgment")
+            pieces: list[dict[str, Any]] = []
+            rng = random.Random(7788)
+            chunk = 9
+            chunks = [slot_dicts[i : i + chunk] for i in range(0, len(slot_dicts), chunk)]
+            for idx, piece in enumerate(chunks):
+                pieces.append({"batch_id": f"rc-logical-piece-{idx}", "group_id": "rc-logical", "sequence": idx, "slots": piece})
+            rng.shuffle(pieces)
+            split_res = BatchRecoveryService(split_ledger).recover("rc-trigger", pieces, reason="fuzz_split")
+
+            whole_ledger.commit_batch_checkpoint("rc-trigger", 1, 0, "dig-t", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, 6, 6, 0, {})
+            whole_ledger.commit_batch_checkpoint("rc-logical", 1, 1, "dig-l", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, len(bids), len(bids), 0, {})
+            whole_ledger.retract_late_batch("rc-trigger", reason="wash_misjudgment")
+            whole_res = BatchRecoveryService(whole_ledger).recover(
+                "rc-trigger", [{"batch_id": "rc-logical", "slots": slot_dicts, "micro_batch_size": 8}], reason="fuzz_whole",
+            )
+            max_diff = max(abs(a - b) for a, b in zip(split_res.weights, whole_res.weights))
+            parity_ok = split_res.restored_batches == ("rc-logical",) and whole_res.restored_batches == ("rc-logical",) and max_diff <= 1e-12
+            cases.append(FaultReplayCaseResult(
+                "recovery_shuffled_split_matches_whole", parity_ok,
+                f"max_weight_diff={max_diff:.3e} split={split_res.weights} whole={whole_res.weights}",
+            ))
+        finally:
+            split_ledger.close()
+            whole_ledger.close()
+
+        # 2) Re-submitting a withdrawn batch id is rejected at the ledger tombstone.
+        reject_ledger = TankerLedgerStore(":memory:")
+        try:
+            reject_ledger.commit_batch_checkpoint(
+                "rc-withdrawn", 1, 0, "dig-w", (0.1, 0.0, 0.0, 0.0), 0.0, 1, "0.1", 3, 3, 3, 0, {},
+            )
+            reject_ledger.retract_late_batch("rc-withdrawn", reason="wash_misjudgment")
+            rejected = False
+            try:
+                reject_ledger.commit_batch_checkpoint(
+                    "rc-withdrawn", 1, 1, "dig-w", (0.1, 0.0, 0.0, 0.0), 0.0, 1, "0.1", 3, 3, 3, 0, {},
+                )
+            except BatchWithdrawnError:
+                rejected = True
+            cases.append(FaultReplayCaseResult("withdrawn_batch_resubmit_rejected", rejected, f"rejected={rejected}"))
+        finally:
+            reject_ledger.close()
+
+        # 3) After a policy rollback, invalidated higher-version batches stay frozen.
+        guard_ledger = TankerLedgerStore(":memory:")
+        try:
+            policy = guard_ledger.get_active_policy()
+            v2_bids = self.generate_sample_bids(count=12, seed=4243, policy_version=2)
+            guard_ledger.commit_batch_checkpoint("rb-base", 1, 0, "dig-b", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, 6, 6, 0, {})
+            guard_ledger.commit_batch_checkpoint("rb-bad", 1, 1, "dig-bad", (0.0, 0.0, 0.0, 0.0), 0.0, 1, "0", 0, 6, 6, 0, {})
+            guard_ledger.publish_policy("recovery-guard-v2")
+            guard_ledger.commit_batch_checkpoint(
+                batch_id="rb-v2", policy_version=2, expected_revision=2, payload_digest="dig-v2",
+                weights=(0.9, 0.9, 0.9, 0.9), bias=0.5, step_count=2, cumulative_loss="2.0",
+                active_slots_total=12, slot_count=12, valid_count=12, masked_count=0, corridor_summary={},
+            )
+            guard_ledger.rollback_policy(1, reason="fuzz_rollback")
+            guard_ledger.retract_late_batch("rb-bad", reason="wash_misjudgment")
+            guard_res = BatchRecoveryService(guard_ledger).recover(
+                "rb-bad", [{"batch_id": "rb-v2", "slots": [s.to_dict() for s in v2_bids]}], reason="fuzz_rollback_guard",
+            )
+            v2_row = guard_ledger.get_batch_record("rb-v2")
+            v2_decision = next((d for d in guard_res.decisions if d.batch_id == "rb-v2"), None)
+            guard_ok = (
+                guard_res.restored_batches == ()
+                and v2_decision is not None
+                and v2_decision.reason_code == "POLICY_VERSION_INVALID"
+                and v2_row is not None and v2_row.status == "FROZEN"
+                and guard_res.weights == (0.0, 0.0, 0.0, 0.0)
+            )
+            cases.append(FaultReplayCaseResult(
+                "rollback_blocks_invalidated_recovery", guard_ok,
+                f"kept={guard_res.kept_frozen_batches} reason={v2_decision.reason_code if v2_decision else None}",
+            ))
+        finally:
+            guard_ledger.close()
+
+        return cases
 
     def run_linear_bench(self, items: int = 1500, batch_size: int = 50) -> BenchMetricsReport:
         if items <= 0 or batch_size <= 0:
